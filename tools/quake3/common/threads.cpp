@@ -649,3 +649,32 @@ void RunThreadsOn( int workcnt, bool showpacifier, void ( *func )( int ) ){
 #endif
 
 #endif
+
+
+/*
+   ThreadSetLowPriority
+   lets the whole process run below normal priority, so interactive programs stay responsive
+   while compiling; it still gets all of the cpu that they leave idle.
+   (deliberately not the stronger background/efficiency modes, which would also limit
+   the process to efficiency cores and throttle its io on hybrid cpus)
+ */
+
+#ifdef WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+bool ThreadSetLowPriority(){
+	return SetPriorityClass( GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS );
+}
+#else
+#include <sys/resource.h>
+
+bool ThreadSetLowPriority(){
+	return setpriority( PRIO_PROCESS, 0, 10 ) == 0;
+}
+#endif

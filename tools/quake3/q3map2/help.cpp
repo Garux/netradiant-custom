@@ -463,6 +463,7 @@ static void HelpCommon()
 		{ "-fs_pakpath <path>", "Specify a package directory (can be used more than once to look in multiple paths)" },
 		{ "-game <gamename>", "Load settings for the given game (default: quake3), -help -game lists available games" },
 		{ "-maxmapdrawsurfs <N>", "Sets max amount of mapDrawSurfs, used during .map compilation (-bsp, -convert), default = 131072" },
+		{ "-lowpriority", "Run below normal priority: uses all idle cpu, but other programs stay responsive while compiling" },
 		{ "-subdivisions <F>", "multiplier for patch subdivisions quality" },
 		{ "-threads <N>", "number of threads to use" },
 		{ "-v", "Verbose mode" },

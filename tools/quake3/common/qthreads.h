@@ -27,3 +27,6 @@ void ThreadSetDefault();
 void RunThreadsOnIndividual( int workcnt, bool showpacifier, void ( *func )( int ) );
 void ThreadLock();
 void ThreadUnlock();
+
+/* runs the process below normal priority; returns false if that failed */
+bool ThreadSetLowPriority();
