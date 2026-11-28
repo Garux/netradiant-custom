@@ -1925,6 +1925,53 @@ static void WriteBSPFileAfterLight( const char *bspFileName ){
 
 
 /*
+   DebugPhaseHash()
+   debugging aid for finding nondeterminism: when env Q3MAP2_DEBUG_PHASEHASH names a file,
+   writes a hash of every raw lightmap's buffers after the given phase.
+   two runs can then be diffed to find the first phase whose results differ.
+ */
+
+static void DebugPhaseHash( const char *phase ){
+	static FILE *file = []() -> FILE* {
+		const char *path = getenv( "Q3MAP2_DEBUG_PHASEHASH" );
+		return path != nullptr ? fopen( path, "wt" ) : nullptr;
+	}();
+	if ( file == nullptr ) {
+		return;
+	}
+	const auto fnv = []( uint64_t h, const void *data, size_t size ){
+		for ( const byte *p = (const byte*)data, *end = p + size; p != end; ++p )
+			h = ( h ^ *p ) * 1099511628211ull;
+		return h;
+	};
+	constexpr uint64_t seed = 1469598103934665603ull;
+	fprintf( file, "%s drawverts %016llx\n", phase, (unsigned long long)fnv( seed, yDrawVerts.data(), yDrawVerts.size() * sizeof( yDrawVerts[ 0 ] ) ) );
+	uint64_t total = seed;
+	for ( int i = 0; i < numRawLightmaps; ++i )
+	{
+		const rawLightmap_t& lm = rawLightmaps[ i ];
+		const size_t n = size_t( lm.sw ) * lm.sh;
+		const auto part = [&]( const void *data, size_t size ){ return data != nullptr ? fnv( seed, data, size ) : 0; };
+		const uint64_t parts[] = {
+			part( lm.superLuxels[ 0 ], n * sizeof( SuperLuxel ) ),
+			part( lm.superOrigins, n * sizeof( Vector3 ) ),
+			part( lm.superNormals, n * sizeof( Vector3 ) ),
+			part( lm.superClusters, n * sizeof( int ) ),
+			part( lm.superFloodLight, n * sizeof( SuperFloodLight ) ),
+			part( lm.bspLuxels[ 0 ], size_t( lm.w ) * lm.h * sizeof( Vector3 ) ),
+		};
+		fprintf( file, "%s %d luxels %016llx origins %016llx normals %016llx clusters %016llx flood %016llx bsp %016llx\n", phase, i,
+		         (unsigned long long)parts[ 0 ], (unsigned long long)parts[ 1 ], (unsigned long long)parts[ 2 ],
+		         (unsigned long long)parts[ 3 ], (unsigned long long)parts[ 4 ], (unsigned long long)parts[ 5 ] );
+		total = fnv( total, parts, sizeof( parts ) );
+	}
+	fprintf( file, "%s total %016llx\n", phase, (unsigned long long)total );
+	fflush( file );
+}
+
+
+
+/*
    LightWorld()
    does what it says...
  */
@@ -2010,8 +2057,10 @@ static void LightWorld( bool fastAllocate, bool bounceStore ){
 	subdivideThreshold *= subdivideThreshold;
 
 	/* map the world luxels */
+	DebugPhaseHash( "BeforeMapRawLightmap" );
 	Sys_Printf( "--- MapRawLightmap ---\n" );
 	RunThreadsOnIndividual( numRawLightmaps, true, MapRawLightmap );
+	DebugPhaseHash( "MapRawLightmap" );
 	Sys_Printf( "%9d luxels\n", numLuxels );
 	Sys_Printf( "%9d luxels mapped\n", numLuxelsMapped );
 	Sys_Printf( "%9d luxels occluded\n", numLuxelsOccluded );
@@ -2020,10 +2069,12 @@ static void LightWorld( bool fastAllocate, bool bounceStore ){
 	if ( dirty ) {
 		Sys_Printf( "--- DirtyRawLightmap ---\n" );
 		RunThreadsOnIndividual( numRawLightmaps, true, DirtyRawLightmap );
+		DebugPhaseHash( "DirtyRawLightmap" );
 	}
 
 	/* floodlight pass */
 	FloodlightRawLightmaps();
+	DebugPhaseHash( "FloodlightRawLightmaps" );
 
 	/* ydnar: set up light envelopes */
 	SetupEnvelopes( false, fast );
@@ -2037,12 +2088,15 @@ static void LightWorld( bool fastAllocate, bool bounceStore ){
 	Sys_Printf( "--- IlluminateRawLightmap ---\n" );
 	RunThreadsOnIndividual( numRawLightmaps, true, IlluminateRawLightmap );
 	Sys_Printf( "%9d luxels illuminated\n", numLuxelsIlluminated );
+	DebugPhaseHash( "IlluminateRawLightmap" );
 
 	StitchSurfaceLightmaps();
+	DebugPhaseHash( "StitchSurfaceLightmaps" );
 
 	Sys_Printf( "--- IlluminateVertexes ---\n" );
 	RunThreadsOnIndividual( bspDrawSurfaces.size(), true, IlluminateVertexes );
 	Sys_Printf( "%9d vertexes illuminated\n", numVertsIlluminated );
+	DebugPhaseHash( "IlluminateVertexes" );
 
 	/* ydnar: emit statistics on light culling */
 	Sys_FPrintf( SYS_VRB, "%9d lights plane culled\n", lightsPlaneCulled );
@@ -2604,6 +2658,10 @@ int LightMain( Args& args ){
 		while ( args.takeArg( "-nobouncestore" ) ) {
 			bounceStore = false;
 			Sys_Printf( "Storing BSP, lightmap and shader files only once after last bounce\n" );
+		}
+		while ( args.takeArg( "-splitwork" ) ) {
+			threadsHelpWithJobs = true;
+			Sys_Printf( "Splitting large lightmaps' work across threads\n" );
 		}
 
 		while ( args.takeArg( "-nocollapse" ) ) {

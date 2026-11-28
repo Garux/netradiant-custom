@@ -259,6 +259,7 @@ static void HelpLight()
 		{ "-skyscale <F>, -sky <F>", "Scaling factor for sky and sun light" },
 		{ "-slowallocate", "Use old (a bit more careful, but much slower) lightmaps packing algorithm" },
 		{ "-sphericalscale <F>, -spherical <F>", "Scaling factor for spherical point light entities" },
+		{ "-splitwork", "Split large lightmaps' work across threads, so all cores stay busy until the end of each pass (same output, faster)" },
 		{ "-spotscale <F>, -spot <F>", "Scaling factor for spot point light entities" },
 		{ "-sRGB", "Treat colors, textures, and lightmaps as sRGB colorspace" },
 		{ "-sRGBcolor", "Treat shader and light entity colors as sRGB colorspace" },
