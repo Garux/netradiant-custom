@@ -1483,14 +1483,21 @@ static void TraceGrid( int num ){
 	trace.cluster = ClusterForPointExt( trace.origin, GRID_EPSILON );
 	if ( trace.cluster < CLUSTER_NORMAL ) {
 		/* try to nudge the origin around to find a valid point */
+		/* random sequence is seeded per grid point: rand() state is per thread,
+		   so using it here made the result depend on which thread got which point */
+		uint32_t seed = uint32_t( num ) * 2654435761u + 1;
+		const auto random = [&seed](){
+			seed = seed * 1664525u + 1013904223u;
+			return ( seed >> 8 ) * ( 1.0 / 16777216.0 );
+		};
 		const Vector3 baseOrigin( trace.origin );
 		double step = 0;
 		while ( ( step += 0.005 ) <= 1 )
 		{
 			trace.origin = baseOrigin;
-			trace.origin[ 0 ] += step * ( Random() - 0.5 ) * gridSize[0];
-			trace.origin[ 1 ] += step * ( Random() - 0.5 ) * gridSize[1];
-			trace.origin[ 2 ] += step * ( Random() - 0.5 ) * gridSize[2];
+			trace.origin[ 0 ] += step * ( random() - 0.5 ) * gridSize[0];
+			trace.origin[ 1 ] += step * ( random() - 0.5 ) * gridSize[1];
+			trace.origin[ 2 ] += step * ( random() - 0.5 ) * gridSize[2];
 
 			/* ydnar: changed to find cluster num */
 			trace.cluster = ClusterForPointExt( trace.origin, VERTEX_EPSILON );
