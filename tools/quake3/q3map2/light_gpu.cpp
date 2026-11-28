@@ -86,8 +86,10 @@ T VkStruct( VkStructureType type ){
 	X( vkCmdBindDescriptorSets ) \
 	X( vkCmdPushConstants ) \
 	X( vkCmdDispatch ) \
+	X( vkCmdDispatchIndirect ) \
 	X( vkCmdPipelineBarrier ) \
 	X( vkCmdCopyBuffer ) \
+	X( vkCmdFillBuffer ) \
 	X( vkCreateQueryPool ) \
 	X( vkDestroyQueryPool ) \
 	X( vkCmdResetQueryPool ) \
@@ -149,10 +151,38 @@ struct Constants
 	uint32_t debugMode;
 	uint32_t kernel;                            /* KERNEL_* in the shader */
 	VkDeviceAddress params;                     /* GatherParams */
+	VkDeviceAddress job;                        /* LightJob */
+	VkDeviceAddress world;                      /* WorldData */
 };
-static_assert( sizeof( Constants ) == 96 );
+static_assert( sizeof( Constants ) == 112 );
 
-enum { KERNEL_TRACE = 0, KERNEL_GATHER_RAYS = 1, KERNEL_GATHER_REDUCE = 2 };
+enum { KERNEL_TRACE = 0, KERNEL_GATHER_RAYS = 1, KERNEL_GATHER_REDUCE = 2, KERNEL_LIGHT_INITIAL = 3, KERNEL_LIGHT_ACCUMULATE = 5, KERNEL_LIGHT_MARK = 6, KERNEL_LIGHT_SUBSAMPLE = 7, KERNEL_LIGHT_WALK = 8, KERNEL_LIGHT_ARGS = 10 };
+
+/* World in the shader */
+struct WorldData
+{
+	VkDeviceAddress nodes, planes, leafs, leafBrushes, brushes, sides, opaque, vis;
+	int32_t hasVis, leafBytes, numOpaque, pad;
+};
+static_assert( sizeof( WorldData ) == 80 );
+
+/* Job in the shader */
+struct LightJob
+{
+	VkDeviceAddress luxels, tmp, sub, flags, outs, jobLights, lightClusters, lights, windings, counters, items, candidates, dispatchArgs;
+	int32_t sw, sh, numJobLights, numLightClusters;
+	int32_t recvShadows, numSurfaces, twoSided, testOcclusion;
+	int32_t lightSamples, searchBoxSize, faster, lightAngleHL;
+	int32_t oneSky, totalTmp, rayFlags, numItems;
+	float linearScale;
+	int32_t inlineBudget;
+	VkDeviceAddress diagonals;
+	int32_t walkBudget, pad;
+};
+static_assert( sizeof( LightJob ) == 192 );
+static_assert( sizeof( GpuLight ) == 96 );
+static_assert( sizeof( GpuLuxel ) == 32 );
+static_assert( sizeof( GpuJobLight ) == 64 );
 
 /* Params in the shader */
 struct GatherParams
@@ -179,9 +209,13 @@ struct Slot
 	VkCommandPool pool = VK_NULL_HANDLE;
 	VkCommandBuffer cmd = VK_NULL_HANDLE;
 	VkFence fence = VK_NULL_HANDLE;
+	uint32_t queue = 0;                         /* index in queues */
 	Buffer rays, hits, surfaces;
 	Buffer samples, vectors, params, outs;      /* gathers */
 	Buffer values;                              /* gathers: a value per ray, on the GPU */
+	Buffer staging, readback;                   /* lightmap jobs: uploads and results */
+	Buffer jobLuxels, jobOuts, jobClusters, jobSurfaces, jobLights, jobTmp, jobSub, jobFlags, jobParams, jobCounters; /* on the GPU */
+	Buffer jobItems, jobCandidates, jobArgs, jobDiagonals;
 	VkQueryPool timestamps = VK_NULL_HANDLE;   /* shader start and end */
 };
 
@@ -195,12 +229,21 @@ VkPhysicalDevice physicalDevice = VK_NULL_HANDLE;
 VkPhysicalDeviceMemoryProperties memoryProperties;
 VkDevice device = VK_NULL_HANDLE;
 uint32_t queueFamily = 0;
-VkQueue queue = VK_NULL_HANDLE;
-std::mutex queueMutex;
+/* several queues: a barrier waits for all the work submitted before it to its queue, so batches of
+   different threads on one queue would wait for each other */
+const uint32_t maxQueues = 8;
+VkQueue queues[ maxQueues ];
+std::mutex queueMutexes[ maxQueues ];
+uint32_t numQueues = 1;
 VkCommandPool setupPool = VK_NULL_HANDLE;
 VkDeviceSize scratchAlignment = 256;
 
 Buffer triangles, infos, nodes, paths, images, vertices, instances;
+Buffer worldNodes, worldPlanes, worldLeafs, worldLeafBrushes, worldBrushes, worldSides, worldOpaque, worldVis, worldData;
+Buffer lightTable, lightWindings;
+GpuLightParams lightParams;
+std::atomic<long long> statKernelNanoseconds[ 3 ];
+std::atomic<long long> statLightmaps, statLightmapFallbacks, statLightMicroseconds, statOverflowRays, statSolidOverflowRays, statUnpredictedStamps;
 Buffer blasBuffer, tlasBuffer;
 VkAccelerationStructureKHR blas = VK_NULL_HANDLE, tlas = VK_NULL_HANDLE;
 VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
@@ -222,6 +265,40 @@ void Check( VkResult result, const char *what ){
 		Error( "-gpu: %s failed (Vulkan error %d)", what, int( result ) );
 	}
 }
+
+/* the GPU stopped working during the compile (the driver reset it, it ran out of memory, it hung):
+   the GPU isn't used any more and the CPU does the rest, from the work the GPU didn't finish */
+std::atomic<bool> gpuFailed{ false };
+
+void GpuFail( const char *what, VkResult result ){
+	if ( !gpuFailed.exchange( true ) ) {
+		if ( result == VK_TIMEOUT ) {
+			Sys_Warning( "-gpu: %s: the GPU did not finish its work in time, the CPU lights the rest of the map\n", what );
+		}
+		else{
+			Sys_Warning( "-gpu: %s failed (Vulkan error %d), the CPU lights the rest of the map\n", what, int( result ) );
+		}
+	}
+}
+
+/* during the compile: false, the GPU failed (now or before) */
+bool Soft( VkResult result, const char *what ){
+	if ( result != VK_SUCCESS ) {
+		GpuFail( what, result );
+		return false;
+	}
+	return !gpuFailed.load();
+}
+
+/* the longest wait for a batch (env Q3MAP2_DEBUG_GPU_TIMEOUT, seconds): a batch takes well under a second,
+   and on Windows the driver resets a GPU busy for 2 s; elsewhere a hung GPU would otherwise wait forever */
+uint64_t BatchTimeout(){
+	static const double seconds = getenv( "Q3MAP2_DEBUG_GPU_TIMEOUT" ) != nullptr ? atof( getenv( "Q3MAP2_DEBUG_GPU_TIMEOUT" ) ) : 60;
+	return uint64_t( std::max( seconds, 0.001 ) * 1e9 );
+}
+
+/* the device's dispatch limits: workgroups in x, y */
+uint32_t maxGroupsX = 65535, maxGroupsY = 65535;
 
 bool LoadVulkan(){
 #ifdef _WIN32
@@ -313,13 +390,17 @@ long long RateDevice( VkPhysicalDevice physical, uint32_t& family, std::string& 
 	vkGetPhysicalDeviceQueueFamilyProperties( physical, &count, nullptr );
 	std::vector<VkQueueFamilyProperties> families( count );
 	vkGetPhysicalDeviceQueueFamilyProperties( physical, &count, families.data() );
+	/* the first compute queue family; env Q3MAP2_DEBUG_GPU_FAMILY picks another (debugging aid) */
 	family = count;
 	for ( uint32_t i = 0; i < count; ++i )
 	{
-		if ( families[ i ].queueFlags & VK_QUEUE_COMPUTE_BIT ) {
+		if ( ( families[ i ].queueFlags & VK_QUEUE_COMPUTE_BIT ) && family == count ) {
 			family = i;
-			break;
 		}
+	}
+	if ( const char *forced = getenv( "Q3MAP2_DEBUG_GPU_FAMILY" ); forced != nullptr && uint32_t( atoi( forced ) ) < count
+	  && ( families[ atoi( forced ) ].queueFlags & VK_QUEUE_COMPUTE_BIT ) ) {
+		family = atoi( forced );
 	}
 	if ( family == count ) {
 		why = "no compute queue";
@@ -353,39 +434,6 @@ uint32_t FindMemoryType( uint32_t typeBits, VkMemoryPropertyFlags required, VkMe
 	Error( "-gpu: no suitable memory type" );
 }
 
-Buffer CreateBuffer( VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags required, VkMemoryPropertyFlags preferred = 0 ){
-	Buffer b;
-	b.size = std::max<VkDeviceSize>( size, 16 );
-
-	VkBufferCreateInfo info = VkStruct<VkBufferCreateInfo>( VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO );
-	info.size = b.size;
-	info.usage = usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-	Check( vkCreateBuffer( device, &info, nullptr, &b.buffer ), "vkCreateBuffer" );
-
-	VkMemoryRequirements requirements;
-	vkGetBufferMemoryRequirements( device, b.buffer, &requirements );
-	VkMemoryAllocateFlagsInfo flags = VkStruct<VkMemoryAllocateFlagsInfo>( VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO );
-	flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
-	VkMemoryAllocateInfo allocate = VkStruct<VkMemoryAllocateInfo>( VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO );
-	allocate.pNext = &flags;
-	allocate.allocationSize = requirements.size;
-	allocate.memoryTypeIndex = FindMemoryType( requirements.memoryTypeBits, required, preferred );
-	Check( vkAllocateMemory( device, &allocate, nullptr, &b.memory ), "vkAllocateMemory" );
-	Check( vkBindBufferMemory( device, b.buffer, b.memory, 0 ), "vkBindBufferMemory" );
-
-	const VkMemoryPropertyFlags memoryFlags = memoryProperties.memoryTypes[ allocate.memoryTypeIndex ].propertyFlags;
-	if ( memoryFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT ) {
-		Check( vkMapMemory( device, b.memory, 0, VK_WHOLE_SIZE, 0, &b.mapped ), "vkMapMemory" );
-		b.coherent = memoryFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-	}
-
-	VkBufferDeviceAddressInfo address = VkStruct<VkBufferDeviceAddressInfo>( VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO );
-	address.buffer = b.buffer;
-	b.address = vkGetBufferDeviceAddress( device, &address );
-	return b;
-}
-
 void DestroyBuffer( Buffer& b ){
 	if ( b.buffer != VK_NULL_HANDLE ) {
 		vkDestroyBuffer( device, b.buffer, nullptr );
@@ -396,23 +444,82 @@ void DestroyBuffer( Buffer& b ){
 	b = Buffer();
 }
 
+/* soft: during the compile, a failure (out of GPU memory) fails the GPU and returns false instead of stopping */
+bool MakeBuffer( Buffer& b, VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags required, VkMemoryPropertyFlags preferred, bool soft ){
+	const auto ok = [soft]( VkResult result, const char *what ){
+		if ( soft ) {
+			return Soft( result, what );
+		}
+		Check( result, what );
+		return true;
+	};
+	b = Buffer();
+	b.size = std::max<VkDeviceSize>( size, 16 );
+
+	VkBufferCreateInfo info = VkStruct<VkBufferCreateInfo>( VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO );
+	info.size = b.size;
+	info.usage = usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	if ( !ok( vkCreateBuffer( device, &info, nullptr, &b.buffer ), "vkCreateBuffer" ) ) {
+		DestroyBuffer( b );
+		return false;
+	}
+
+	VkMemoryRequirements requirements;
+	vkGetBufferMemoryRequirements( device, b.buffer, &requirements );
+	VkMemoryAllocateFlagsInfo flags = VkStruct<VkMemoryAllocateFlagsInfo>( VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO );
+	flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+	VkMemoryAllocateInfo allocate = VkStruct<VkMemoryAllocateInfo>( VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO );
+	allocate.pNext = &flags;
+	allocate.allocationSize = requirements.size;
+	allocate.memoryTypeIndex = FindMemoryType( requirements.memoryTypeBits, required, preferred );
+	if ( !ok( vkAllocateMemory( device, &allocate, nullptr, &b.memory ), "vkAllocateMemory" )
+	  || !ok( vkBindBufferMemory( device, b.buffer, b.memory, 0 ), "vkBindBufferMemory" ) ) {
+		DestroyBuffer( b );
+		return false;
+	}
+
+	const VkMemoryPropertyFlags memoryFlags = memoryProperties.memoryTypes[ allocate.memoryTypeIndex ].propertyFlags;
+	if ( memoryFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT ) {
+		if ( !ok( vkMapMemory( device, b.memory, 0, VK_WHOLE_SIZE, 0, &b.mapped ), "vkMapMemory" ) ) {
+			DestroyBuffer( b );
+			return false;
+		}
+		b.coherent = memoryFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+	}
+
+	VkBufferDeviceAddressInfo address = VkStruct<VkBufferDeviceAddressInfo>( VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO );
+	address.buffer = b.buffer;
+	b.address = vkGetBufferDeviceAddress( device, &address );
+	return true;
+}
+
+Buffer CreateBuffer( VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags required, VkMemoryPropertyFlags preferred = 0 ){
+	Buffer b;
+	MakeBuffer( b, size, usage, required, preferred, false );
+	return b;
+}
+
 /* host buffers for batches: written or read by the CPU */
 const VkMemoryPropertyFlags hostMemory = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 
-void EnsureDeviceBuffer( Buffer& b, VkDeviceSize size ){
+/* batch buffers, grown as needed: false, the GPU failed */
+bool EnsureDeviceBuffer( Buffer& b, VkDeviceSize size ){
 	if ( b.size < size ) {
 		const VkDeviceSize grown = std::max( size, b.size * 2 );
 		DestroyBuffer( b );
-		b = CreateBuffer( grown, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT );
+		return MakeBuffer( b, grown, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, true );
 	}
+	return true;
 }
 
-void EnsureHostBuffer( Buffer& b, VkDeviceSize size, VkMemoryPropertyFlags preferred ){
+bool EnsureHostBuffer( Buffer& b, VkDeviceSize size, VkMemoryPropertyFlags preferred ){
 	if ( b.size < size ) {
 		const VkDeviceSize grown = std::max( size, b.size * 2 );
 		DestroyBuffer( b );
-		b = CreateBuffer( grown, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, preferred );
+		return MakeBuffer( b, grown, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, preferred, true );
 	}
+	return true;
 }
 
 /* records and runs commands, waiting for them to finish (setup only) */
@@ -437,8 +544,8 @@ void RunCommands( Record&& record ){
 	submit.commandBufferCount = 1;
 	submit.pCommandBuffers = &cmd;
 	{
-		std::lock_guard lock( queueMutex );
-		Check( vkQueueSubmit( queue, 1, &submit, fence ), "vkQueueSubmit" );
+		std::lock_guard lock( queueMutexes[ 0 ] );
+		Check( vkQueueSubmit( queues[ 0 ], 1, &submit, fence ), "vkQueueSubmit" );
 	}
 	Check( vkWaitForFences( device, 1, &fence, VK_TRUE, UINT64_MAX ), "vkWaitForFences" );
 	vkDestroyFence( device, fence, nullptr );
@@ -544,12 +651,23 @@ bool CreateDevice(){
 	if ( properties.limits.timestampComputeAndGraphics ) {
 		timestampPeriod = properties.limits.timestampPeriod;
 	}
+	maxGroupsX = std::max( properties.limits.maxComputeWorkGroupCount[ 0 ], 1u );
+	maxGroupsY = std::max( properties.limits.maxComputeWorkGroupCount[ 1 ], 1u );
 
-	const float priority = 1;
+	uint32_t numFamilies = 0;
+	vkGetPhysicalDeviceQueueFamilyProperties( physicalDevice, &numFamilies, nullptr );
+	std::vector<VkQueueFamilyProperties> families( numFamilies );
+	vkGetPhysicalDeviceQueueFamilyProperties( physicalDevice, &numFamilies, families.data() );
+	numQueues = std::clamp( families[ queueFamily ].queueCount, 1u, maxQueues );
+	/* debugging aid: env Q3MAP2_DEBUG_GPU_QUEUES limits the number of queues */
+	if ( const char *forced = getenv( "Q3MAP2_DEBUG_GPU_QUEUES" ) ) {
+		numQueues = std::clamp( uint32_t( atoi( forced ) ), 1u, numQueues );
+	}
+	const float priorities[ maxQueues ] = { 1, 1, 1, 1, 1, 1, 1, 1 };
 	VkDeviceQueueCreateInfo queueInfo = VkStruct<VkDeviceQueueCreateInfo>( VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO );
 	queueInfo.queueFamilyIndex = queueFamily;
-	queueInfo.queueCount = 1;
-	queueInfo.pQueuePriorities = &priority;
+	queueInfo.queueCount = numQueues;
+	queueInfo.pQueuePriorities = priorities;
 
 	Features features; /* all off but these */
 	features.rayQuery.rayQuery = VK_TRUE;
@@ -567,13 +685,14 @@ bool CreateDevice(){
 		Sys_Warning( "-gpu: could not open %s\n", properties.deviceName );
 		return false;
 	}
-	vkGetDeviceQueue( device, queueFamily, 0, &queue );
+	for ( uint32_t i = 0; i < numQueues; ++i )
+		vkGetDeviceQueue( device, queueFamily, i, &queues[ i ] );
 
 	VkCommandPoolCreateInfo poolInfo = VkStruct<VkCommandPoolCreateInfo>( VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO );
 	poolInfo.queueFamilyIndex = queueFamily;
 	Check( vkCreateCommandPool( device, &poolInfo, nullptr, &setupPool ), "vkCreateCommandPool" );
 
-	Sys_Printf( "-gpu: tracing on %s\n", properties.deviceName );
+	Sys_Printf( "-gpu: tracing on %s (%u queues of family %u)\n", properties.deviceName, numQueues, queueFamily );
 	return true;
 }
 
@@ -635,7 +754,15 @@ void CreatePipeline(){
 	vkUpdateDescriptorSets( device, 1, &write, 0, nullptr );
 }
 
+/* timestamps of a batch: 0 start, 1 end, 2 after the initial pass, 3 before and 4 after the accumulation,
+   5 after the subsampling ahead and 6 after the walk of the last supersampling round */
+const uint32_t numTimestamps = 7;
+
+/* nullptr: the GPU failed */
 Slot *AcquireSlot(){
+	if ( gpuFailed ) {
+		return nullptr;
+	}
 	{
 		std::lock_guard lock( slotsMutex );
 		if ( !freeSlots.empty() ) {
@@ -648,22 +775,31 @@ Slot *AcquireSlot(){
 	VkCommandPoolCreateInfo poolInfo = VkStruct<VkCommandPoolCreateInfo>( VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO );
 	poolInfo.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
 	poolInfo.queueFamilyIndex = queueFamily;
-	Check( vkCreateCommandPool( device, &poolInfo, nullptr, &slot->pool ), "vkCreateCommandPool" );
+	if ( !Soft( vkCreateCommandPool( device, &poolInfo, nullptr, &slot->pool ), "vkCreateCommandPool" ) ) {
+		return nullptr; /* the GPU isn't used any more: its objects are left to the driver */
+	}
 	VkCommandBufferAllocateInfo allocate = VkStruct<VkCommandBufferAllocateInfo>( VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO );
 	allocate.commandPool = slot->pool;
 	allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
 	allocate.commandBufferCount = 1;
-	Check( vkAllocateCommandBuffers( device, &allocate, &slot->cmd ), "vkAllocateCommandBuffers" );
+	if ( !Soft( vkAllocateCommandBuffers( device, &allocate, &slot->cmd ), "vkAllocateCommandBuffers" ) ) {
+		return nullptr;
+	}
 	VkFenceCreateInfo fenceInfo = VkStruct<VkFenceCreateInfo>( VK_STRUCTURE_TYPE_FENCE_CREATE_INFO );
-	Check( vkCreateFence( device, &fenceInfo, nullptr, &slot->fence ), "vkCreateFence" );
+	if ( !Soft( vkCreateFence( device, &fenceInfo, nullptr, &slot->fence ), "vkCreateFence" ) ) {
+		return nullptr;
+	}
 	if ( timestampPeriod != 0 ) {
 		VkQueryPoolCreateInfo queryInfo = VkStruct<VkQueryPoolCreateInfo>( VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO );
 		queryInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
-		queryInfo.queryCount = 2;
-		Check( vkCreateQueryPool( device, &queryInfo, nullptr, &slot->timestamps ), "vkCreateQueryPool" );
+		queryInfo.queryCount = numTimestamps;
+		if ( !Soft( vkCreateQueryPool( device, &queryInfo, nullptr, &slot->timestamps ), "vkCreateQueryPool" ) ) {
+			return nullptr;
+		}
 	}
 
 	std::lock_guard lock( slotsMutex );
+	slot->queue = uint32_t( allSlots.size() % numQueues );
 	allSlots.push_back( std::move( slot ) );
 	return allSlots.back().get();
 }
@@ -728,6 +864,33 @@ bool GpuSetup( const GpuScene& scene ){
 
 	CreatePipeline();
 
+	/* the bsp tree, brushes and pvs */
+	{
+		const GpuWorld& w = scene.world;
+		worldNodes = Upload( w.nodes, storage );
+		worldPlanes = Upload( w.planes, storage );
+		worldLeafs = Upload( w.leafs, storage );
+		worldLeafBrushes = Upload( w.leafBrushes, storage );
+		worldBrushes = Upload( w.brushes, storage );
+		worldSides = Upload( w.sides, storage );
+		worldOpaque = Upload( w.opaque, storage );
+		worldVis = Upload( w.vis, storage );
+		WorldData data;
+		data.nodes = worldNodes.address;
+		data.planes = worldPlanes.address;
+		data.leafs = worldLeafs.address;
+		data.leafBrushes = worldLeafBrushes.address;
+		data.brushes = worldBrushes.address;
+		data.sides = worldSides.address;
+		data.opaque = worldOpaque.address;
+		data.vis = worldVis.address;
+		data.hasVis = w.hasVis;
+		data.leafBytes = w.leafBytes;
+		data.numOpaque = int32_t( w.opaque.size() );
+		data.pad = 0;
+		worldData = Upload( std::vector<WorldData>{ data }, storage );
+	}
+
 	sceneConstants = {};
 	sceneConstants.triangles = triangles.address;
 	sceneConstants.infos = infos.address;
@@ -737,6 +900,7 @@ bool GpuSetup( const GpuScene& scene ){
 	sceneConstants.headNode = scene.headNode;
 	sceneConstants.numBspNodes = scene.numBspNodes;
 	sceneConstants.skyFlag = scene.skyFlag;
+	sceneConstants.world = worldData.address;
 	/* debugging aid: env Q3MAP2_DEBUG_GPU_MODE skips parts of the shader's work (see light_gpu_trace.comp) */
 	if ( const char *mode = getenv( "Q3MAP2_DEBUG_GPU_MODE" ) ) {
 		sceneConstants.debugMode = uint32_t( atoi( mode ) );
@@ -753,15 +917,27 @@ namespace
 const size_t maxPerDispatch = size_t( 65535 ) * 64;
 const VkMemoryPropertyFlags cachedMemory = VK_MEMORY_PROPERTY_HOST_CACHED_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 
-/* records a batch's commands, runs them and waits: the shader's writes are visible to the host after */
+/* records a batch's commands, runs them and waits: the shader's writes are visible to the host after;
+   false: the GPU failed, the batch's results aren't there */
 template<typename Record>
-void RunBatch( Slot *slot, Record&& record ){
-	Check( vkResetCommandPool( device, slot->pool, 0 ), "vkResetCommandPool" );
+bool RunBatch( Slot *slot, Record&& record ){
+	/* debugging aid: env Q3MAP2_DEBUG_GPU_FAIL=<n> fails the GPU at its nth batch, to test the CPU taking over */
+	static const long long failAt = getenv( "Q3MAP2_DEBUG_GPU_FAIL" ) != nullptr ? atoll( getenv( "Q3MAP2_DEBUG_GPU_FAIL" ) ) : 0;
+	static std::atomic<long long> batchCount;
+	if ( failAt > 0 && ++batchCount == failAt ) {
+		GpuFail( "a batch (test failure, env Q3MAP2_DEBUG_GPU_FAIL)", VK_ERROR_DEVICE_LOST );
+	}
+	if ( gpuFailed
+	  || !Soft( vkResetCommandPool( device, slot->pool, 0 ), "vkResetCommandPool" ) ) {
+		return false;
+	}
 	VkCommandBufferBeginInfo begin = VkStruct<VkCommandBufferBeginInfo>( VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO );
 	begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-	Check( vkBeginCommandBuffer( slot->cmd, &begin ), "vkBeginCommandBuffer" );
+	if ( !Soft( vkBeginCommandBuffer( slot->cmd, &begin ), "vkBeginCommandBuffer" ) ) {
+		return false;
+	}
 	if ( slot->timestamps != VK_NULL_HANDLE ) {
-		vkCmdResetQueryPool( slot->cmd, slot->timestamps, 0, 2 );
+		vkCmdResetQueryPool( slot->cmd, slot->timestamps, 0, numTimestamps );
 		vkCmdWriteTimestamp( slot->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, slot->timestamps, 0 );
 	}
 	vkCmdBindPipeline( slot->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline );
@@ -774,28 +950,44 @@ void RunBatch( Slot *slot, Record&& record ){
 	barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
 	barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
 	vkCmdPipelineBarrier( slot->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr );
-	Check( vkEndCommandBuffer( slot->cmd ), "vkEndCommandBuffer" );
+	/* (a failure while recording, like no memory for an upload, failed the GPU: Soft() is false) */
+	if ( !Soft( vkEndCommandBuffer( slot->cmd ), "vkEndCommandBuffer" ) ) {
+		return false;
+	}
 
 	VkSubmitInfo submit = VkStruct<VkSubmitInfo>( VK_STRUCTURE_TYPE_SUBMIT_INFO );
 	submit.commandBufferCount = 1;
 	submit.pCommandBuffers = &slot->cmd;
 	{
-		std::lock_guard lock( queueMutex );
-		Check( vkQueueSubmit( queue, 1, &submit, slot->fence ), "vkQueueSubmit" );
+		std::lock_guard lock( queueMutexes[ slot->queue ] );
+		if ( !Soft( vkQueueSubmit( queues[ slot->queue ], 1, &submit, slot->fence ), "vkQueueSubmit" ) ) {
+			return false;
+		}
 	}
-	Check( vkWaitForFences( device, 1, &slot->fence, VK_TRUE, UINT64_MAX ), "vkWaitForFences" );
-	Check( vkResetFences( device, 1, &slot->fence ), "vkResetFences" );
+	/* a batch the GPU doesn't finish in time (it hung): the GPU may still be at it, so the slot and its
+	   buffers are never used or freed again */
+	if ( !Soft( vkWaitForFences( device, 1, &slot->fence, VK_TRUE, BatchTimeout() ), "vkWaitForFences" )
+	  || !Soft( vkResetFences( device, 1, &slot->fence ), "vkResetFences" ) ) {
+		return false;
+	}
 	if ( slot->timestamps != VK_NULL_HANDLE ) {
 		uint64_t ticks[ 2 ];
 		if ( vkGetQueryPoolResults( device, slot->timestamps, 0, 2, sizeof( ticks ), ticks, sizeof( uint64_t ), VK_QUERY_RESULT_64_BIT ) == VK_SUCCESS ) {
 			statShaderNanoseconds += (long long)( ( ticks[ 1 ] - ticks[ 0 ] ) * double( timestampPeriod ) );
 		}
 	}
+	return true;
 }
 
+/* a workgroup of 256 threads per 256 threads; the callers keep the workgroups within the device's limit */
 void Dispatch( VkCommandBuffer cmd, const Constants& constants, size_t threads ){
 	vkCmdPushConstants( cmd, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof( constants ), &constants );
-	vkCmdDispatch( cmd, uint32_t( ( threads + 63 ) / 64 ), 1, 1 );
+	vkCmdDispatch( cmd, uint32_t( ( threads + 255 ) / 256 ), 1, 1 );
+}
+
+/* the workgroups of a 256 thread dispatch fit in the device's limit */
+bool DispatchFits( size_t threads ){
+	return ( threads + 255 ) / 256 <= maxGroupsX;
 }
 
 /* a dispatch's writes are seen by the next one */
@@ -806,42 +998,67 @@ void ComputeBarrier( VkCommandBuffer cmd ){
 	vkCmdPipelineBarrier( cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr );
 }
 
-/* the host reads what the GPU wrote */
-void ReadBuffer( const Buffer& b, void *destination, size_t size ){
+/* the host reads what the GPU wrote; false: the GPU failed */
+bool ReadBuffer( const Buffer& b, void *destination, size_t size ){
 	if ( !b.coherent ) {
 		VkMappedMemoryRange range = VkStruct<VkMappedMemoryRange>( VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE );
 		range.memory = b.memory;
 		range.size = VK_WHOLE_SIZE;
-		Check( vkInvalidateMappedMemoryRanges( device, 1, &range ), "vkInvalidateMappedMemoryRanges" );
+		if ( !Soft( vkInvalidateMappedMemoryRanges( device, 1, &range ), "vkInvalidateMappedMemoryRanges" ) ) {
+			return false;
+		}
 	}
 	const auto start = std::chrono::steady_clock::now();
 	memcpy( destination, b.mapped, size );
 	statCopyMicroseconds += std::chrono::duration_cast<std::chrono::microseconds>( std::chrono::steady_clock::now() - start ).count();
+	return true;
 }
 
-void WriteBuffer( Buffer& b, const void *source, size_t size, VkMemoryPropertyFlags preferred = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT ){
-	EnsureHostBuffer( b, std::max<size_t>( size, 4 ), preferred );
+/* false: the GPU failed */
+bool WriteBuffer( Buffer& b, const void *source, size_t size, VkMemoryPropertyFlags preferred = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT ){
+	if ( !EnsureHostBuffer( b, std::max<size_t>( size, 4 ), preferred ) ) {
+		return false;
+	}
 	const auto start = std::chrono::steady_clock::now();
 	if ( size != 0 ) {
 		memcpy( b.mapped, source, size );
 	}
 	statCopyMicroseconds += std::chrono::duration_cast<std::chrono::microseconds>( std::chrono::steady_clock::now() - start ).count();
+	return true;
 }
+}
+
+bool GpuFailed(){
+	return gpuFailed;
 }
 
 void GpuTrace( const GpuRay *rays, GpuHit *hits, size_t count, const int *surfaces, size_t numSurfaces ){
 	if ( count == 0 ) {
 		return;
 	}
+	/* the GPU failed: the CPU traces the rays (GpuTraceBatch::apply()) */
+	const auto failed = [&](){
+		for ( size_t i = 0; i < count; ++i )
+		{
+			hits[ i ] = GpuHit{};
+			hits[ i ].status = GPU_HIT_OVERFLOW;
+		}
+	};
 	const auto start = std::chrono::steady_clock::now();
 	Slot *slot = AcquireSlot();
-	WriteBuffer( slot->surfaces, surfaces, numSurfaces * sizeof( int ) );
+	if ( slot == nullptr || !WriteBuffer( slot->surfaces, surfaces, numSurfaces * sizeof( int ) ) ) {
+		failed();
+		return;
+	}
 
 	for ( size_t first = 0; first < count; first += maxPerDispatch )
 	{
 		const size_t n = std::min( count - first, maxPerDispatch );
-		WriteBuffer( slot->rays, rays + first, n * sizeof( GpuRay ) );
-		EnsureHostBuffer( slot->hits, n * sizeof( GpuHit ), cachedMemory );
+		if ( !WriteBuffer( slot->rays, rays + first, n * sizeof( GpuRay ) )
+		  || !EnsureHostBuffer( slot->hits, n * sizeof( GpuHit ), cachedMemory ) ) {
+			failed();
+			return;
+		}
 
 		Constants constants = sceneConstants;
 		constants.rays = slot->rays.address;
@@ -849,10 +1066,13 @@ void GpuTrace( const GpuRay *rays, GpuHit *hits, size_t count, const int *surfac
 		constants.surfaces = slot->surfaces.address;
 		constants.count = uint32_t( n );
 		constants.kernel = KERNEL_TRACE;
-		RunBatch( slot, [&]( VkCommandBuffer cmd ){
+		if ( !RunBatch( slot, [&]( VkCommandBuffer cmd ){
 			Dispatch( cmd, constants, n );
-		} );
-		ReadBuffer( slot->hits, hits + first, n * sizeof( GpuHit ) );
+		} )
+		  || !ReadBuffer( slot->hits, hits + first, n * sizeof( GpuHit ) ) ) {
+			failed();
+			return;
+		}
 	}
 
 	ReleaseSlot( slot );
@@ -865,21 +1085,33 @@ void GpuGather( const GpuGatherParams& params, const GpuGatherSample *samples, s
 	if ( count == 0 || params.numVectors <= 0 ) {
 		return;
 	}
+	/* the GPU failed: the CPU computes the samples (GPU_GATHER_OVERFLOW) */
+	const auto failed = [&](){
+		for ( size_t i = 0; i < count; ++i )
+			outs[ i ] = GpuGatherOut{ 0, GPU_GATHER_OVERFLOW };
+	};
 	const auto start = std::chrono::steady_clock::now();
 	Slot *slot = AcquireSlot();
-	WriteBuffer( slot->surfaces, params.surfaces, params.numSurfaces * sizeof( int ) );
 	std::vector<float> vectors( params.numVectors * 4, 0.0f );
 	for ( int i = 0; i < params.numVectors; ++i )
 		std::copy_n( params.vectors + i * 3, 3, vectors.begin() + i * 4 );
-	WriteBuffer( slot->vectors, vectors.data(), vectors.size() * sizeof( float ) );
+	if ( slot == nullptr
+	  || !WriteBuffer( slot->surfaces, params.surfaces, params.numSurfaces * sizeof( int ) )
+	  || !WriteBuffer( slot->vectors, vectors.data(), vectors.size() * sizeof( float ) ) ) {
+		failed();
+		return;
+	}
 
 	const size_t maxSamples = std::max<size_t>( 1, maxPerDispatch / params.numVectors );
 	for ( size_t first = 0; first < count; first += maxSamples )
 	{
 		const size_t n = std::min( count - first, maxSamples );
-		WriteBuffer( slot->samples, samples + first, n * sizeof( GpuGatherSample ) );
-		EnsureDeviceBuffer( slot->values, n * params.numVectors * 16 );
-		EnsureHostBuffer( slot->outs, n * sizeof( GpuGatherOut ), cachedMemory );
+		if ( !WriteBuffer( slot->samples, samples + first, n * sizeof( GpuGatherSample ) )
+		  || !EnsureDeviceBuffer( slot->values, n * params.numVectors * 16 )
+		  || !EnsureHostBuffer( slot->outs, n * sizeof( GpuGatherOut ), cachedMemory ) ) {
+			failed();
+			return;
+		}
 
 		GatherParams gather;
 		gather.samples = slot->samples.address;
@@ -896,19 +1128,25 @@ void GpuGather( const GpuGatherParams& params, const GpuGatherSample *samples, s
 		gather.rayFlags = params.rayFlags;
 		gather.translucentFlag = params.translucentFlag;
 		gather.ooDepth = params.ooDepth;
-		WriteBuffer( slot->params, &gather, sizeof( gather ) );
+		if ( !WriteBuffer( slot->params, &gather, sizeof( gather ) ) ) {
+			failed();
+			return;
+		}
 
 		Constants constants = sceneConstants;
 		constants.surfaces = slot->surfaces.address;
 		constants.params = slot->params.address;
-		RunBatch( slot, [&]( VkCommandBuffer cmd ){
+		if ( !RunBatch( slot, [&]( VkCommandBuffer cmd ){
 			constants.kernel = KERNEL_GATHER_RAYS;
 			Dispatch( cmd, constants, n * params.numVectors );
 			ComputeBarrier( cmd );
 			constants.kernel = KERNEL_GATHER_REDUCE;
 			Dispatch( cmd, constants, n );
-		} );
-		ReadBuffer( slot->outs, outs + first, n * sizeof( GpuGatherOut ) );
+		} )
+		  || !ReadBuffer( slot->outs, outs + first, n * sizeof( GpuGatherOut ) ) ) {
+			failed();
+			return;
+		}
 	}
 
 	ReleaseSlot( slot );
@@ -917,19 +1155,475 @@ void GpuGather( const GpuGatherParams& params, const GpuGatherSample *samples, s
 	statMicroseconds += std::chrono::duration_cast<std::chrono::microseconds>( std::chrono::steady_clock::now() - start ).count();
 }
 
+void GpuSetInfos( const std::vector<GpuInfo>& newInfos ){
+	if ( device == VK_NULL_HANDLE || gpuFailed || !Soft( vkDeviceWaitIdle( device ), "vkDeviceWaitIdle" ) ) {
+		return;
+	}
+	DestroyBuffer( infos );
+	infos = Upload( newInfos, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT );
+	sceneConstants.infos = infos.address;
+}
+
+void GpuSetLights( const std::vector<GpuLight>& lights, const std::vector<float>& windings, const GpuLightParams& params ){
+	if ( device == VK_NULL_HANDLE || gpuFailed || !Soft( vkDeviceWaitIdle( device ), "vkDeviceWaitIdle" ) ) {
+		return;
+	}
+	DestroyBuffer( lightTable );
+	DestroyBuffer( lightWindings );
+	lightTable = Upload( lights, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT );
+	lightWindings = Upload( windings, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT );
+	lightParams = params;
+}
+
+namespace
+{
+size_t Align16( size_t size ){
+	return ( size + 15 ) & ~size_t( 15 );
+}
+
+void Barrier( VkCommandBuffer cmd, VkPipelineStageFlags srcStage, VkAccessFlags srcAccess, VkPipelineStageFlags dstStage, VkAccessFlags dstAccess ){
+	VkMemoryBarrier barrier = VkStruct<VkMemoryBarrier>( VK_STRUCTURE_TYPE_MEMORY_BARRIER );
+	barrier.srcAccessMask = srcAccess;
+	barrier.dstAccessMask = dstAccess;
+	vkCmdPipelineBarrier( cmd, srcStage, dstStage, 0, 1, &barrier, 0, nullptr, 0, nullptr );
+}
+
+/* data copied to GPU buffers at the start of a batch */
+struct UploadItem
+{
+	Buffer *buffer;
+	const void *data;
+	size_t size;
+};
+
+/* (no memory for the staging buffer fails the GPU, RunBatch() returns false) */
+void RecordUploads( Slot *slot, VkCommandBuffer cmd, std::initializer_list<UploadItem> items ){
+	size_t total = 0;
+	for ( const UploadItem& item : items )
+		total += Align16( item.size );
+	if ( !EnsureHostBuffer( slot->staging, std::max<size_t>( total, 16 ), VK_MEMORY_PROPERTY_HOST_COHERENT_BIT ) ) {
+		return;
+	}
+	size_t offset = 0;
+	const auto start = std::chrono::steady_clock::now();
+	for ( const UploadItem& item : items )
+	{
+		if ( item.size == 0 ) {
+			continue;
+		}
+		memcpy( static_cast<char*>( slot->staging.mapped ) + offset, item.data, item.size );
+		const VkBufferCopy copy{ offset, 0, item.size };
+		vkCmdCopyBuffer( cmd, slot->staging.buffer, item.buffer->buffer, 1, &copy );
+		offset += Align16( item.size );
+	}
+	statCopyMicroseconds += std::chrono::duration_cast<std::chrono::microseconds>( std::chrono::steady_clock::now() - start ).count();
+	Barrier( cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT );
+}
+
+/* luxels of per-light buffers in one batch */
+const size_t maxJobTmp = size_t( 1 ) << 21;
+/* supersampling rounds for the luxels the walk didn't predict (env Q3MAP2_DEBUG_GPU_ROUNDS) */
+const int subsampleRounds = getenv( "Q3MAP2_DEBUG_GPU_ROUNDS" ) != nullptr ? std::max( 1, atoi( getenv( "Q3MAP2_DEBUG_GPU_ROUNDS" ) ) ) : 256;
+std::atomic<long long> statPausedLights;
+/* luxels the walk of a light may subsample itself per round, one per stamp thread, before it pauses (env Q3MAP2_DEBUG_GPU_INLINE) */
+const int inlineBudget = getenv( "Q3MAP2_DEBUG_GPU_INLINE" ) != nullptr ? std::max( 0, atoi( getenv( "Q3MAP2_DEBUG_GPU_INLINE" ) ) ) : 4096;
+/* stamp diagonals a light's walk may visit per supersampling round (env Q3MAP2_DEBUG_GPU_WALK): the walk of a
+   light is one workgroup's sequential work, which the driver may stop as hung (Windows resets a GPU busy for 2 s)
+   on big lightmaps; the light pauses and the next round resumes it, in the same order */
+const int walkBudget = getenv( "Q3MAP2_DEBUG_GPU_WALK" ) != nullptr ? std::max( 1, atoi( getenv( "Q3MAP2_DEBUG_GPU_WALK" ) ) ) : 256;
+std::atomic<long long> statLimitLightmaps, statFailedLightmaps;
+}
+
+bool GpuIlluminateLightmap( const GpuLightmapJob& job ){
+	if ( lightTable.buffer == VK_NULL_HANDLE || gpuFailed ) {
+		return false;
+	}
+	const size_t numLuxels = size_t( job.sw ) * job.sh;
+	/* the accumulation dispatch: a thread per luxel */
+	if ( !DispatchFits( numLuxels ) ) {
+		++statLimitLightmaps;
+		return false;
+	}
+	const auto start = std::chrono::steady_clock::now();
+	Slot *slot = AcquireSlot();
+	if ( slot == nullptr ) {
+		return false;
+	}
+	/* the GPU failed: the CPU does the lightmap (and the GPU isn't used any more, the slot neither) */
+	const auto failed = [&](){
+		++statFailedLightmaps;
+		return false;
+	};
+	static const bool jobLog = getenv( "Q3MAP2_DEBUG_GPU_JOBLOG" ) != nullptr;
+	if ( jobLog ) {
+		fprintf( stderr, "gpu job %dx%d lights %d\n", job.sw, job.sh, job.numLights );
+		fflush( stderr );
+	}
+
+	if ( !EnsureDeviceBuffer( slot->jobLuxels, numLuxels * sizeof( GpuLuxel ) )
+	  || !EnsureDeviceBuffer( slot->jobOuts, numLuxels * 16 )
+	  || !EnsureDeviceBuffer( slot->jobClusters, std::max( job.numLightClusters, 1 ) * sizeof( int ) )
+	  || !EnsureDeviceBuffer( slot->jobSurfaces, std::max( job.numSurfaces, 1 ) * sizeof( int ) )
+	  || !EnsureDeviceBuffer( slot->jobParams, sizeof( LightJob ) )
+	  || !EnsureDeviceBuffer( slot->jobCounters, 32 + size_t( job.numLights ) * 4 ) /* counters, then a resume diagonal per light */
+	  || ( slot->jobArgs.buffer == VK_NULL_HANDLE && !MakeBuffer( slot->jobArgs, 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, true ) )
+	  || !EnsureHostBuffer( slot->readback, numLuxels * 16 + 32, cachedMemory ) ) {
+		return failed();
+	}
+
+	/* batches of lights, their per-light buffers within maxJobTmp luxels, and no more lights than
+	   workgroups of a dispatch (the walk: a workgroup per light) */
+	std::vector<GpuJobLight> lights( job.lights, job.lights + job.numLights );
+	bool first = true;
+	for ( size_t begin = 0; begin < lights.size(); )
+	{
+		size_t end = begin;
+		size_t totalTmp = 0;
+		while ( end < lights.size() && end - begin < maxGroupsX && ( end == begin || totalTmp + size_t( lights[ end ].aw ) * lights[ end ].ah <= maxJobTmp ) )
+		{
+			lights[ end ].tmpOffset = int( totalTmp );
+			totalTmp += size_t( lights[ end ].aw ) * lights[ end ].ah;
+			++end;
+		}
+		/* a bit per stamp diagonal of each light (x + 2y in its area) */
+		size_t diagonalWords = 0;
+		for ( size_t l = begin; l < end; ++l )
+		{
+			lights[ l ].pad[ 0 ] = int( diagonalWords );
+			diagonalWords += ( size_t( lights[ l ].aw ) + 2 * size_t( lights[ l ].ah ) ) / 32 + 1;
+		}
+		const bool last = end == lights.size();
+		const int numJobLights = int( end - begin );
+
+		/* work items: the tiles of the lights' regions */
+		std::vector<int> items;
+		for ( size_t l = begin; l < end; ++l )
+		{
+			for ( int k = 0; k < lights[ l ].tileCount; ++k )
+			{
+				const int t = job.tiles[ lights[ l ].tileOffset + k ];
+				items.insert( items.end(), { int( l - begin ), t % job.tilesW, t / job.tilesW, 0 } );
+			}
+		}
+		const uint32_t numItems = uint32_t( items.size() / 4 );
+		/* a workgroup per item, in rows of the device's limit (the shader skips the workgroups past the last
+		   item, WorkItemIndex()); the subsampling ahead: a thread per candidate luxel, at most one per tmp luxel */
+		const uint32_t itemsX = std::min( numItems, maxGroupsX );
+		const uint32_t itemsY = itemsX == 0 ? 0 : uint32_t( ( size_t( numItems ) + itemsX - 1 ) / itemsX );
+		if ( itemsY > maxGroupsY || !DispatchFits( totalTmp ) ) {
+			ReleaseSlot( slot );
+			++statLimitLightmaps;
+			return false;
+		}
+		if ( !EnsureDeviceBuffer( slot->jobItems, std::max<size_t>( items.size(), 4 ) * sizeof( int ) )
+		  || !EnsureDeviceBuffer( slot->jobCandidates, std::max<size_t>( totalTmp, 1 ) * 8 )
+		  || !EnsureDeviceBuffer( slot->jobDiagonals, diagonalWords * 4 )
+		  || !EnsureDeviceBuffer( slot->jobLights, numJobLights * sizeof( GpuJobLight ) )
+		  || !EnsureDeviceBuffer( slot->jobTmp, std::max<size_t>( totalTmp, 1 ) * 16 )
+		  || !EnsureDeviceBuffer( slot->jobSub, std::max<size_t>( totalTmp, 1 ) * 16 )
+		  || !EnsureDeviceBuffer( slot->jobFlags, std::max<size_t>( totalTmp, 1 ) * 4 ) ) {
+			return failed();
+		}
+
+		LightJob params{};
+		params.luxels = slot->jobLuxels.address;
+		params.tmp = slot->jobTmp.address;
+		params.sub = slot->jobSub.address;
+		params.flags = slot->jobFlags.address;
+		params.outs = slot->jobOuts.address;
+		params.jobLights = slot->jobLights.address;
+		params.lightClusters = slot->jobClusters.address;
+		params.lights = lightTable.address;
+		params.windings = lightWindings.address;
+		params.counters = slot->jobCounters.address;
+		params.items = slot->jobItems.address;
+		params.candidates = slot->jobCandidates.address;
+		params.diagonals = slot->jobDiagonals.address;
+		params.dispatchArgs = slot->jobArgs.address;
+		params.numItems = int32_t( numItems );
+		params.sw = job.sw;
+		params.sh = job.sh;
+		params.numJobLights = numJobLights;
+		params.numLightClusters = job.numLightClusters;
+		params.recvShadows = job.recvShadows;
+		params.numSurfaces = job.numSurfaces;
+		params.twoSided = job.twoSided;
+		params.testOcclusion = lightParams.testOcclusion;
+		params.lightSamples = lightParams.lightSamples;
+		params.searchBoxSize = lightParams.searchBoxSize;
+		params.faster = lightParams.faster;
+		params.lightAngleHL = lightParams.lightAngleHL;
+		params.oneSky = lightParams.oneSky;
+		params.totalTmp = int32_t( totalTmp );
+		params.rayFlags = int32_t( lightParams.rayFlags );
+		params.linearScale = lightParams.linearScale;
+		params.inlineBudget = inlineBudget;
+		params.walkBudget = walkBudget;
+
+		Constants constants = sceneConstants;
+		constants.surfaces = slot->jobSurfaces.address;
+		constants.job = slot->jobParams.address;
+
+		const VkPipelineStageFlags compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+		const VkAccessFlags readWrite = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+		const auto mark = [&]( VkCommandBuffer cmd, uint32_t query ){
+			if ( slot->timestamps != VK_NULL_HANDLE ) {
+				vkCmdWriteTimestamp( cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, slot->timestamps, query );
+			}
+		};
+		/* a supersampling round: subsample the candidates added since the last round, walk the lights on;
+		   a walk needing more luxels pauses its light (counters[ 7 ]) */
+		const auto recordRound = [&]( VkCommandBuffer cmd, bool lastRound ){
+			constants.kernel = KERNEL_LIGHT_ARGS;
+			constants.count = 0;
+			Dispatch( cmd, constants, 1 );
+			Barrier( cmd, compute, VK_ACCESS_SHADER_WRITE_BIT, compute | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, readWrite | VK_ACCESS_INDIRECT_COMMAND_READ_BIT );
+			constants.kernel = KERNEL_LIGHT_SUBSAMPLE;
+			vkCmdPushConstants( cmd, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof( constants ), &constants );
+			vkCmdDispatchIndirect( cmd, slot->jobArgs.buffer, 0 );
+			Barrier( cmd, compute, VK_ACCESS_SHADER_WRITE_BIT, compute, readWrite );
+			mark( cmd, 5 );
+			constants.kernel = KERNEL_LIGHT_WALK;
+			constants.count = lastRound ? 1 : 0;
+			vkCmdPushConstants( cmd, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof( constants ), &constants );
+			vkCmdDispatch( cmd, uint32_t( numJobLights ), 1, 1 );
+			Barrier( cmd, compute, VK_ACCESS_SHADER_WRITE_BIT, compute, readWrite );
+			mark( cmd, 6 );
+			constants.count = 0;
+		};
+		/* adds the lights to the luxels unless a walk paused, then the counters (and the luxels) for the host */
+		const auto recordFinish = [&]( VkCommandBuffer cmd ){
+			mark( cmd, 3 );
+			constants.kernel = KERNEL_LIGHT_ACCUMULATE;
+			Dispatch( cmd, constants, numLuxels );
+			Barrier( cmd, compute, VK_ACCESS_SHADER_WRITE_BIT, compute, readWrite );
+			mark( cmd, 4 );
+			Barrier( cmd, compute, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT );
+			const VkBufferCopy counters{ 0, 0, 32 };
+			vkCmdCopyBuffer( cmd, slot->jobCounters.buffer, slot->readback.buffer, 1, &counters );
+			if ( last ) {
+				const VkBufferCopy outs{ 0, 32, numLuxels * 16 };
+				vkCmdCopyBuffer( cmd, slot->jobOuts.buffer, slot->readback.buffer, 1, &outs );
+			}
+			Barrier( cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT );
+		};
+		const bool supersample = lightParams.lightSamples > 1;
+		const auto timestamps = [&]( int round ){
+			if ( slot->timestamps != VK_NULL_HANDLE ) {
+				uint64_t ticks[ numTimestamps ];
+				if ( vkGetQueryPoolResults( device, slot->timestamps, 0, 5, sizeof( ticks ), ticks, sizeof( uint64_t ), VK_QUERY_RESULT_64_BIT ) == VK_SUCCESS ) {
+					for ( int k = 0; k < 3; ++k )
+						statKernelNanoseconds[ k ] += (long long)( ( ticks[ 2 + k ] - ticks[ k == 0 ? 0 : 1 + k ] ) * double( timestampPeriod ) );
+					/* debugging aid: env Q3MAP2_DEBUG_GPU_BATCHLOG=<seconds> logs the light batches taking longer on the GPU */
+					static const double batchLog = getenv( "Q3MAP2_DEBUG_GPU_BATCHLOG" ) != nullptr ? atof( getenv( "Q3MAP2_DEBUG_GPU_BATCHLOG" ) ) : 0;
+					const auto seconds = [&]( int a, int b ){ return ( ticks[ b ] - ticks[ a ] ) * double( timestampPeriod ) * 1e-9; };
+					if ( batchLog > 0 && seconds( 0, 1 ) >= batchLog ) {
+						double ahead = 0, walk = 0;
+						if ( supersample && vkGetQueryPoolResults( device, slot->timestamps, 5, 2, 2 * sizeof( uint64_t ), ticks + 5, sizeof( uint64_t ), VK_QUERY_RESULT_64_BIT ) == VK_SUCCESS ) {
+							ahead = seconds( 2, 5 );
+							walk = seconds( 5, 6 );
+						}
+						fprintf( stderr, "gpu batch: %.3f s (initial %.3f, supersample %.3f: mark and subsample ahead %.3f, walk %.3f; accumulate %.3f) round %d, lightmap %dx%d, %d lights, %zu tmp luxels, %u items\n",
+						         seconds( 0, 1 ), seconds( 0, 2 ), seconds( 2, 3 ), ahead, walk, seconds( 3, 4 ), round, job.sw, job.sh, numJobLights, totalTmp, numItems );
+					}
+				}
+			}
+		};
+		if ( jobLog ) {
+			fprintf( stderr, "  chunk lights %zu..%zu of %zu, tmp %zu, items %u, diagonal words %zu, first %d\n", begin, end, lights.size(), totalTmp, numItems, diagonalWords, int( first ) );
+			fflush( stderr );
+		}
+
+		const bool ran = RunBatch( slot, [&]( VkCommandBuffer cmd ){
+			/* luxels without light, the candidates and the rounds' state */
+			vkCmdFillBuffer( cmd, slot->jobFlags.buffer, 0, std::max<size_t>( totalTmp, 1 ) * 4, 0 );
+			vkCmdFillBuffer( cmd, slot->jobDiagonals.buffer, 0, diagonalWords * 4, 0 );
+			if ( first ) {
+				vkCmdFillBuffer( cmd, slot->jobCounters.buffer, 0, VK_WHOLE_SIZE, 0 );
+			}
+			else{
+				/* keeping the fallback counters and the paused lights */
+				vkCmdFillBuffer( cmd, slot->jobCounters.buffer, 12, 12, 0 );
+				vkCmdFillBuffer( cmd, slot->jobCounters.buffer, 28, VK_WHOLE_SIZE, 0 );
+			}
+			if ( first ) {
+				RecordUploads( slot, cmd, {
+					{ &slot->jobLuxels, job.luxels, numLuxels * sizeof( GpuLuxel ) },
+					{ &slot->jobOuts, job.superLuxels, numLuxels * 16 },
+					{ &slot->jobClusters, job.lightClusters, job.numLightClusters * sizeof( int ) },
+					{ &slot->jobSurfaces, job.surfaces, job.numSurfaces * sizeof( int ) },
+					{ &slot->jobLights, lights.data() + begin, numJobLights * sizeof( GpuJobLight ) },
+					{ &slot->jobItems, items.data(), items.size() * sizeof( int ) },
+					{ &slot->jobParams, &params, sizeof( params ) },
+				} );
+			}
+			else{
+				RecordUploads( slot, cmd, {
+					{ &slot->jobLights, lights.data() + begin, numJobLights * sizeof( GpuJobLight ) },
+					{ &slot->jobItems, items.data(), items.size() * sizeof( int ) },
+					{ &slot->jobParams, &params, sizeof( params ) },
+				} );
+			}
+			/* a workgroup per work item */
+			const auto dispatchItems = [&]( uint32_t kernel ){
+				constants.kernel = kernel;
+				vkCmdPushConstants( cmd, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof( constants ), &constants );
+				vkCmdDispatch( cmd, itemsX, itemsY, 1 );
+			};
+			dispatchItems( KERNEL_LIGHT_INITIAL );
+			Barrier( cmd, compute, VK_ACCESS_SHADER_WRITE_BIT, compute, readWrite );
+			mark( cmd, 2 );
+			if ( supersample ) {
+				/* supersampling: mark the stamps, subsample their luxels ahead, then walk the stamps in order */
+				dispatchItems( KERNEL_LIGHT_MARK );
+				Barrier( cmd, compute, VK_ACCESS_SHADER_WRITE_BIT, compute, readWrite );
+				recordRound( cmd, subsampleRounds == 1 );
+			}
+			recordFinish( cmd );
+		} );
+		/* paused lights: more rounds, only for the lightmaps needing them */
+		uint32_t counters[ 8 ];
+		if ( !ran || !ReadBuffer( slot->readback, counters, sizeof( counters ) ) ) {
+			return failed();
+		}
+		timestamps( 0 );
+		if ( jobLog ) {
+			fprintf( stderr, "  chunk done: counters %u %u %u %u %u %u %u %u\n", counters[ 0 ], counters[ 1 ], counters[ 2 ], counters[ 3 ], counters[ 4 ], counters[ 5 ], counters[ 6 ], counters[ 7 ] );
+			fflush( stderr );
+		}
+		for ( int round = 1; supersample && counters[ 7 ] != 0 && counters[ 2 ] == 0 && round < subsampleRounds; ++round )
+		{
+			if ( jobLog ) {
+				fprintf( stderr, "  round %d\n", round );
+				fflush( stderr );
+			}
+			if ( !RunBatch( slot, [&]( VkCommandBuffer cmd ){
+				vkCmdFillBuffer( cmd, slot->jobCounters.buffer, 28, 4, 0 );
+				Barrier( cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, compute, readWrite );
+				mark( cmd, 2 );
+				recordRound( cmd, round == subsampleRounds - 1 );
+				recordFinish( cmd );
+			} )
+			  || !ReadBuffer( slot->readback, counters, sizeof( counters ) ) ) {
+				return failed();
+			}
+			timestamps( round );
+		}
+		first = false;
+		begin = end;
+		if ( counters[ 0 ] != 0 || counters[ 1 ] != 0 || counters[ 2 ] != 0 ) {
+			break; /* the CPU does the lightmap */
+		}
+	}
+
+	bool ok = true;
+	if ( job.numLights == 0 ) {
+		/* nothing to add */
+	}
+	else
+	{
+		uint32_t counters[ 8 ];
+		std::vector<char> result( numLuxels * 16 + 32 );
+		if ( !ReadBuffer( slot->readback, result.data(), result.size() ) ) {
+			return failed();
+		}
+		memcpy( counters, result.data(), sizeof( counters ) );
+		statPausedLights += counters[ 6 ];
+		statOverflowRays += counters[ 0 ];
+		statSolidOverflowRays += counters[ 1 ];
+		statUnpredictedStamps += counters[ 2 ];
+		if ( counters[ 0 ] != 0 || counters[ 1 ] != 0 || counters[ 2 ] != 0 ) {
+			ok = false;
+			++statLightmapFallbacks;
+		}
+		else{
+			memcpy( job.superLuxels, result.data() + 32, numLuxels * 16 );
+		}
+	}
+	ReleaseSlot( slot );
+	++statLightmaps;
+	statLightMicroseconds += std::chrono::duration_cast<std::chrono::microseconds>( std::chrono::steady_clock::now() - start ).count();
+	return ok;
+}
+
+/* CPU and GPU light side by side: the GPU takes the big lightmaps (luxels times lights of at least
+   env Q3MAP2_DEBUG_GPU_MINWORK, 1e7), where it is many times faster; small ones are faster on the CPU.
+   env Q3MAP2_DEBUG_GPU_INFLIGHT limits the lightmaps on the GPU at once (0: no limit) */
+std::atomic<int> lightInFlight;
+std::atomic<long long> statCpuLightmaps;
+std::atomic<double> statCpuWork, statGpuWork;
+thread_local double gpuLightmapWork;
+thread_local std::chrono::steady_clock::time_point gpuLightmapStart;
+
+bool GpuBeginLightmap( double work ){
+	static const int limit = getenv( "Q3MAP2_DEBUG_GPU_INFLIGHT" ) != nullptr ? atoi( getenv( "Q3MAP2_DEBUG_GPU_INFLIGHT" ) ) : 0;
+	static const double minWork = getenv( "Q3MAP2_DEBUG_GPU_MINWORK" ) != nullptr ? atof( getenv( "Q3MAP2_DEBUG_GPU_MINWORK" ) ) : 1e7;
+	if ( work < minWork ) {
+		++statCpuLightmaps;
+		statCpuWork += work;
+		return false;
+	}
+	if ( limit > 0 ) {
+		int n = lightInFlight.load();
+		do
+		{
+			if ( n >= limit ) {
+				++statCpuLightmaps;
+				statCpuWork += work;
+				return false;
+			}
+		} while ( !lightInFlight.compare_exchange_weak( n, n + 1 ) );
+	}
+	statGpuWork += work;
+	gpuLightmapWork = work;
+	gpuLightmapStart = std::chrono::steady_clock::now();
+	return true;
+}
+
+void GpuEndLightmap(){
+	static const int limit = getenv( "Q3MAP2_DEBUG_GPU_INFLIGHT" ) != nullptr ? atoi( getenv( "Q3MAP2_DEBUG_GPU_INFLIGHT" ) ) : 0;
+	if ( limit > 0 ) {
+		--lightInFlight;
+	}
+	/* debugging aid: env Q3MAP2_DEBUG_GPU_SLOW=<seconds> logs the slower GPU lightmaps */
+	static const double slow = getenv( "Q3MAP2_DEBUG_GPU_SLOW" ) != nullptr ? atof( getenv( "Q3MAP2_DEBUG_GPU_SLOW" ) ) : 0;
+	if ( slow > 0 ) {
+		const double s = std::chrono::duration<double>( std::chrono::steady_clock::now() - gpuLightmapStart ).count();
+		if ( s >= slow ) {
+			fprintf( stderr, "gpu lightmap: %.3f s, work %.0f\n", s, gpuLightmapWork );
+		}
+	}
+}
+
 void GpuShutdown(){
 	if ( device == VK_NULL_HANDLE ) {
 		return;
 	}
+	Sys_Printf( "%9lld lightmaps lit on the CPU while the GPU was busy (work: CPU %.3g, GPU %.3g luxel lights)\n", statCpuLightmaps.load(), statCpuWork.load(), statGpuWork.load() );
 	Sys_Printf( "%9lld GPU rays in %lld batches: %.2f s in the shader, %.1f s in batches and %.1f s copying rays and hits (summed over threads)\n",
 	            statRays.load(), statBatches.load(), statShaderNanoseconds.load() * 1e-9, statMicroseconds.load() * 1e-6, statCopyMicroseconds.load() * 1e-6 );
+	Sys_Printf( "%9s light kernels: initial %.2f s, supersample %.2f s, accumulate %.2f s (summed over jobs)\n", "",
+	            statKernelNanoseconds[ 0 ].load() * 1e-9, statKernelNanoseconds[ 1 ].load() * 1e-9, statKernelNanoseconds[ 2 ].load() * 1e-9 );
+	Sys_Printf( "%9lld lightmaps lit on the GPU (%.1f s summed over threads), %lld redone on the CPU (rays with too many surfaces %lld, too deep in the bsp %lld, lights with too many unpredicted subsamples %lld)\n",
+	            statLightmaps.load(), statLightMicroseconds.load() * 1e-6, statLightmapFallbacks.load(), statOverflowRays.load(), statSolidOverflowRays.load(), statUnpredictedStamps.load() );
+	Sys_Printf( "%9lld light walks paused for another subsampling round (%d rounds)\n", statPausedLights.load(), subsampleRounds );
+	if ( statLimitLightmaps != 0 ) {
+		Sys_Printf( "%9lld lightmaps lit on the CPU, beyond the GPU's dispatch limits\n", statLimitLightmaps.load() );
+	}
+	if ( gpuFailed ) {
+		/* the GPU may still be busy or hung: its objects are left to the driver, which frees them at exit */
+		Sys_Printf( "%9lld lightmaps redone on the CPU when the GPU failed\n", statFailedLightmaps.load() );
+		return;
+	}
 	vkDeviceWaitIdle( device );
 	for ( auto& slot : allSlots )
 	{
 		DestroyBuffer( slot->rays );
 		DestroyBuffer( slot->hits );
 		DestroyBuffer( slot->surfaces );
-		for ( Buffer *b : { &slot->samples, &slot->vectors, &slot->params, &slot->outs, &slot->values } )
+		for ( Buffer *b : { &slot->samples, &slot->vectors, &slot->params, &slot->outs, &slot->values, &slot->staging, &slot->readback,
+		                    &slot->jobLuxels, &slot->jobOuts, &slot->jobClusters, &slot->jobSurfaces, &slot->jobLights, &slot->jobTmp, &slot->jobSub, &slot->jobFlags,
+		                    &slot->jobParams, &slot->jobCounters, &slot->jobItems, &slot->jobCandidates, &slot->jobArgs, &slot->jobDiagonals } )
 			DestroyBuffer( *b );
 		vkDestroyFence( device, slot->fence, nullptr );
 		if ( slot->timestamps != VK_NULL_HANDLE ) {
@@ -945,7 +1639,9 @@ void GpuShutdown(){
 	vkDestroyDescriptorSetLayout( device, setLayout, nullptr );
 	vkDestroyAccelerationStructureKHR( device, tlas, nullptr );
 	vkDestroyAccelerationStructureKHR( device, blas, nullptr );
-	for ( Buffer *b : { &triangles, &infos, &nodes, &paths, &images, &vertices, &instances, &blasBuffer, &tlasBuffer } )
+	for ( Buffer *b : { &triangles, &infos, &nodes, &paths, &images, &vertices, &instances, &blasBuffer, &tlasBuffer,
+	                    &worldNodes, &worldPlanes, &worldLeafs, &worldLeafBrushes, &worldBrushes, &worldSides, &worldOpaque, &worldVis, &worldData,
+	                    &lightTable, &lightWindings } )
 		DestroyBuffer( *b );
 	vkDestroyCommandPool( device, setupPool, nullptr );
 	vkDestroyDevice( device, nullptr );
@@ -960,9 +1656,24 @@ void GpuShutdown(){
 bool GpuSetup( const GpuScene& ){
 	return false;
 }
+bool GpuFailed(){
+	return false;
+}
 void GpuTrace( const GpuRay *, GpuHit *, size_t, const int *, size_t ){
 }
 void GpuGather( const GpuGatherParams&, const GpuGatherSample *, size_t, GpuGatherOut * ){
+}
+void GpuSetLights( const std::vector<GpuLight>&, const std::vector<float>&, const GpuLightParams& ){
+}
+void GpuSetInfos( const std::vector<GpuInfo>& ){
+}
+bool GpuIlluminateLightmap( const GpuLightmapJob& ){
+	return false;
+}
+bool GpuBeginLightmap( double ){
+	return false;
+}
+void GpuEndLightmap(){
 }
 void GpuShutdown(){
 }
