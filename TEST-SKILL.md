@@ -5,7 +5,7 @@ description: Plan and execute bounded, change-driven tests for Auto-Pigeon appli
 
 # Auto-Pigeon testing
 
-Policy revision: 2026-10-22. Treat this file as the repository's portable testing skill.
+Policy revision: 2026-12-03. Treat this file as the repository's portable testing skill.
 
 ## 1. Establish the task and the evidence
 
@@ -94,3 +94,30 @@ Report changed behavior; fresh/reused/reread counts; genuine passes/failures/tim
 Maintain the canonical text at AUT skills/auto-pigeon-testing/SKILL.md. Distribute identical tracked TEST-SKILL.md copies to maintained project repositories, with a short AGENTS.md pointer requiring it before test selection/resumption. Replace superseded blanket testing prose in the existing owner modules rather than append conflicting instructions. Preserve documented required release gates and repository ownership/permission boundaries. Use the approved synchronization/check helper for later changes; do not edit one copy and leave the others stale.
 
 Keep this shared file generic and safe for public repositories: no credentials, host IPs, private map/account names, corpus locations or task logs. Store fleet configuration and run evidence separately. If an unavailable, archived or dirty repository cannot be updated safely, name it in the installation ledger; do not silently call distribution complete. Installing this skill does not grant permission to push another repository or change its product code.
+
+## 13. Run portable tests on the dedicated test host, chosen by measurement
+
+When a prompt is managed (its runner exports `AUT_MANAGED_PROMPT`) and the controller's private fleet policy names a
+dedicated test host, every portable test invocation goes through the one admission path in the tools repository:
+single unit runs, full gates, browser checks, launcher matrix runs, explicit repeats and builds that exist to run tests.
+Use `scripts/fleet.py test --task <id> --run-dir <dir> -- <the owner's normal command>` from the repository whose command
+it is (`--repo` stages siblings beside it), or the repository's normal gate wrapper, which already calls it. Do not start
+those suites by hand in a managed prompt: no shell sandbox stops you, so this paragraph is the rule.
+
+- The host is chosen at each new batch from a fresh measurement: a bounded noninteractive probe of the expected machine
+  and account, aggregate CPU from `/proc/stat` counter deltas over several seconds, available memory, scratch space, tools
+  and live leases. A busy host (above the policy threshold) or a full one means wait and measure again, then defer with the
+  last observation. Never lower a threshold, shorten a window or pick another machine to make a run start.
+- Only a confirmed network outage of the test host (two bounded attempts) permits the controller. A host-key,
+  authentication or identity error, an ineligible purpose, a missing tool, an invalid inventory or a test failure is a
+  refusal or a result: report it, with the operator's remedy, and do not run the suite locally to get a pass.
+- A task that checks the controller's own state (a migration against its own journals) or a separately scoped platform or
+  deployment job states an exact-machine reason, which is recorded; its portable parts are still admitted normally.
+- Sources are the committed full SHAs, never the working tree: commit first, stage pinned trees or bundles into a
+  task-owned directory, with a synthetic environment and no credentials, databases, user content or real `.env`. The
+  entry returns the child's own exit status and a receipt; a wrapper, transfer or cleanup failure is reported apart from
+  the child's result, and a lost connection leaves an owned attempt to adopt, never a second run.
+- Beta and production hosts never receive test work. A browser, Docker or runtime capability the test host lacks is an
+  explicit refusal with an operator remedy; do not change its groups, sudo rules or system files to get past it.
+- Keep hostnames, accounts and thresholds in the controller's private inventory, never in this file or a public default.
+  A historical handoff that ran elsewhere keeps its recorded outcome.
