@@ -126,3 +126,7 @@ re-read whole files.
 After big code changes, refresh the graph with `trail build` (deterministic,
 no API key, $0).
 <!-- trail:end -->
+
+## Test placement (HITL 2026-12-05)
+
+Run portable tests on `ubuntu26-64gb` first; if it is busy, on `ubuntu24`; if both are busy, wait 3 minutes and retry in that order.
