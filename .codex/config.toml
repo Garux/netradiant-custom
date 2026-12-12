@@ -1,0 +1,5 @@
+sandbox_mode = "workspace-write"
+
+[sandbox_workspace_write]
+# HITL 2026-12-08: every agent may read and write both trees, wherever it is run from.
+writable_roots = ["/home/bario/mapper-code", "/home/bario/mapper"]
