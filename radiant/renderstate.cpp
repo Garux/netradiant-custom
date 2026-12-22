@@ -810,6 +810,11 @@ inline void setFogState( const OpenGLFogState& state ){
 	gl().glFogfv( GL_FOG_COLOR, vector4_to_array( state.colour ) );
 }
 
+const GLfloat c_polygonOffsetDefaultFactor = -1;
+const GLfloat c_polygonOffsetDefaultUnits = 1;
+const GLfloat c_polygonOffsetDecalFactor = -1;
+const GLfloat c_polygonOffsetDecalUnits = -2;
+
 #define DEBUG_SHADERS 0
 void OpenGLState_apply( const OpenGLState& self, OpenGLState& current, unsigned int globalstate );
 
@@ -893,7 +898,7 @@ public:
 		// global settings that are not set in renderstates
 		gl().glFrontFace( GL_CW );
 		gl().glCullFace( GL_BACK );
-		gl().glPolygonOffset( -1, 1 );
+		gl().glPolygonOffset( c_polygonOffsetDefaultFactor, c_polygonOffsetDefaultUnits );
 		{
 			const GLubyte pattern[132] = {
 				0xAA, 0xAA, 0xAA, 0xAA, 0x55, 0x55, 0x55, 0x55,
@@ -957,6 +962,7 @@ public:
 		gl().glDisable( GL_ALPHA_TEST );
 		gl().glDisable( GL_LINE_STIPPLE );
 		gl().glDisable( GL_POLYGON_STIPPLE );
+		gl().glDisable( GL_POLYGON_OFFSET_FILL );
 		gl().glDisable( GL_POLYGON_OFFSET_LINE );
 
 		gl().glBindTexture( GL_TEXTURE_2D, 0 );
@@ -1282,6 +1288,17 @@ void OpenGLState_apply( const OpenGLState& self, OpenGLState& current, unsigned 
 	}
 	else if ( delta & ~state & RENDER_FILL ) {
 		gl().glPolygonMode( GL_FRONT_AND_BACK, GL_LINE );
+		GlobalOpenGL_debugAssertNoErrors();
+	}
+
+	if ( delta & state & RENDER_OFFSETFILL ) {
+		gl().glPolygonOffset( c_polygonOffsetDecalFactor, c_polygonOffsetDecalUnits );
+		gl().glEnable( GL_POLYGON_OFFSET_FILL );
+		GlobalOpenGL_debugAssertNoErrors();
+	}
+	else if ( delta & ~state & RENDER_OFFSETFILL ) {
+		gl().glDisable( GL_POLYGON_OFFSET_FILL );
+		gl().glPolygonOffset( c_polygonOffsetDefaultFactor, c_polygonOffsetDefaultUnits );
 		GlobalOpenGL_debugAssertNoErrors();
 	}
 
@@ -2036,6 +2053,10 @@ void OpenGLShader::construct( const char* name ){
 				}
 			}
 			state.m_colour = Vector4( m_shader->getTexture()->color, 1 );
+
+			if ( ( m_shader->getFlags() & QER_POLYGONOFFSET ) != 0 ) {
+				state.m_state |= RENDER_OFFSETFILL;
+			}
 
 			if ( ( m_shader->getFlags() & QER_TRANS ) != 0 ) {
 				state.m_state |= RENDER_BLEND;

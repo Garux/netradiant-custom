@@ -784,7 +784,8 @@ void ModelBrowser_render(){
 	                               | RENDER_LIGHTING
 	                               | RENDER_TEXTURE
 	                               | RENDER_SMOOTH
-	                               | RENDER_SCALED;
+	                               | RENDER_SCALED
+	                               | RENDER_OFFSETFILL;
 
 
 	Matrix4 m_projection;
