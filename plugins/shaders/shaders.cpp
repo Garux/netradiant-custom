@@ -1191,6 +1191,9 @@ bool ShaderTemplate::parseQuake3( Tokeniser& tokeniser ){
 			if ( string_equal_nocase( token, "qer_nocarve" ) ) {
 				m_nFlags |= QER_NOCARVE;
 			}
+			else if ( string_equal_nocase( token, "polygonoffset" ) ) {
+				m_nFlags |= QER_POLYGONOFFSET;
+			}
 			else if ( string_equal_nocase( token, "qer_trans" ) ) {
 				RETURN_FALSE_IF_FAIL( Tokeniser_getFloat( tokeniser, m_fTrans ) );
 				m_nFlags |= QER_TRANS;
